@@ -1,0 +1,29 @@
+# secrets — never commit
+.env
+.env.*
+!.env.example
+*.secret
+secrets/
+
+# deps & build
+node_modules/
+.next/
+.cloudbase-next/
+dist/
+build/
+__pycache__/
+.venv/
+*.tsbuildinfo
+*.log
+*.zip
+
+# local caches & runtime participant records (never commit)
+.cache/
+data/cache/
+data/runtime/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
