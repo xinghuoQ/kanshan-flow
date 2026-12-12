@@ -54,6 +54,18 @@ export async function POST(req: NextRequest) {
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       let closed = false;
+      const cleanupTimers = () => {
+        if (heartbeat) {
+          clearInterval(heartbeat);
+          heartbeat = null;
+        }
+      };
+      const onAbort = () => {
+        closed = true;
+        cleanupTimers();
+      };
+      req.signal?.addEventListener('abort', onAbort, { once: true });
+
       const send = (event: FlowStreamEvent) => {
         if (closed) return;
         try {
@@ -62,10 +74,25 @@ export async function POST(req: NextRequest) {
           );
         } catch {
           closed = true;
+          cleanupTimers();
         }
       };
 
+      let heartbeat: ReturnType<typeof setInterval> | null = setInterval(() => {
+        if (closed) {
+          cleanupTimers();
+          return;
+        }
+        try {
+          controller.enqueue(encoder.encode(': keepalive\n\n'));
+        } catch {
+          closed = true;
+          cleanupTimers();
+        }
+      }, 1500);
+
       try {
+        controller.enqueue(encoder.encode(': connected\n\n'));
         await generateDecisionFlowGraphStream(
           {
             topicOrUrl:
@@ -101,6 +128,8 @@ export async function POST(req: NextRequest) {
           });
         }
       } finally {
+        req.signal?.removeEventListener('abort', onAbort);
+        cleanupTimers();
         if (!closed) {
           closed = true;
           try {

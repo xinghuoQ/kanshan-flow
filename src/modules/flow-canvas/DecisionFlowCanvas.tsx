@@ -87,6 +87,59 @@ const SAFE_FIT_VIEW_PADDING = {
   right: '48px',
 } as const;
 
+const TRANSIENT_HTTP_STATUSES = new Set([429, 502, 503, 504]);
+
+async function waitMs(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (signal?.aborted) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function fetchJsonWithRetry(
+  url: string,
+  init?: RequestInit,
+  retries = 1
+): Promise<{ res: Response; data: Record<string, unknown> }> {
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      const res = await fetch(url, init);
+      if (
+        attempt < retries &&
+        !init?.signal?.aborted &&
+        TRANSIENT_HTTP_STATUSES.has(res.status)
+      ) {
+        await waitMs(700, init?.signal);
+        continue;
+      }
+      const data = (await res.json().catch(() => ({}))) as Record<
+        string,
+        unknown
+      >;
+      return { res, data };
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError' || init?.signal?.aborted) {
+        throw err;
+      }
+      lastError = err;
+      if (attempt < retries) {
+        await waitMs(700, init?.signal);
+        continue;
+      }
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Network request failed');
+}
+
 function triggerFileDownload(filename: string, content: string, mimeType: string) {
   const blob = new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
@@ -542,17 +595,23 @@ function DecisionFlowCanvasInner({ initialGraph }: InnerCanvasProps) {
       setQuickCreateError(null);
 
       try {
-        const res = await fetch('/api/flow/quick-card', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ topic }),
-        });
-        const data = await res.json();
+        const { res, data } = await fetchJsonWithRetry(
+          '/api/flow/quick-card',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ topic }),
+          },
+          1
+        );
         if (!res.ok) {
-          setQuickCreateError(data.error || '检索卡片生成失败，请稍后重试。');
+          setQuickCreateError(
+            (typeof data.error === 'string' && data.error) ||
+              '检索卡片生成失败，请稍后重试。'
+          );
           return;
         }
-        const payload = data as QuickCardResponse;
+        const payload = data as unknown as QuickCardResponse;
         const mergedSources = [...graph.sources];
         const seenSrc = new Set(mergedSources.map((s) => s.sourceId));
         for (const s of payload.newSources ?? []) {
@@ -863,26 +922,32 @@ function DecisionFlowCanvasInner({ initialGraph }: InnerCanvasProps) {
           .filter((c) => activeConditionIds.includes(c.id))
           .map((c) => c.label);
 
-        const res = await fetch('/api/flow/challenge', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            graphTitle: graph.questionTitle,
-            reefNode: activeChallengeNode,
-            userPlan: planText,
-            activeConditions: activeConditionLabels,
-            existingNodeTitles: graph.nodes.map((n) => n.title),
-            existingSources: graph.sources.slice(0, 10),
-          }),
-        });
+        const { res, data } = await fetchJsonWithRetry(
+          '/api/flow/challenge',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              graphTitle: graph.questionTitle,
+              reefNode: activeChallengeNode,
+              userPlan: planText,
+              activeConditions: activeConditionLabels,
+              existingNodeTitles: graph.nodes.map((n) => n.title),
+              existingSources: graph.sources.slice(0, 10),
+            }),
+          },
+          1
+        );
 
-        const data = await res.json();
         if (!res.ok) {
-          setChallengeError(data.error || '排雷裁决请求失败，请稍后重试。');
+          setChallengeError(
+            (typeof data.error === 'string' && data.error) ||
+              '排雷裁决请求失败，请稍后重试。'
+          );
           return;
         }
 
-        const verdictRes = data as ReefChallengeResponse;
+        const verdictRes = data as unknown as ReefChallengeResponse;
         setActiveVerdict(verdictRes);
 
         const mergedSources = [...graph.sources];
@@ -1056,23 +1121,87 @@ function DecisionFlowCanvasInner({ initialGraph }: InnerCanvasProps) {
       setCustomCondition('');
       setActivePresetId(presetId ?? null);
 
+      let workingGraph: DecisionFlowGraph | null = null;
+      let receivedComplete = false;
+      let receivedError = false;
+
+      const runFallbackJsonGenerate = async (): Promise<boolean> => {
+        if (abortController.signal.aborted) return false;
+        setShowBlockingOverlay(!workingGraph);
+        setStreamingStatusMsg('流式通道波动，已自动切换稳定通道继续生成…');
+
+        const { res: fbRes, data: fbData } = await fetchJsonWithRetry(
+          '/api/flow/generate',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              topicOrUrl: clean,
+              hintTitle: hintTitle?.trim() || undefined,
+              presetId,
+            }),
+            signal: abortController.signal,
+          },
+          1
+        );
+
+        if (!fbRes.ok) {
+          setErrorBanner(
+            (typeof fbData.error === 'string' && fbData.error) ||
+              '暂时无法为该问题生成决策流，请尝试换个核心词。'
+          );
+          return false;
+        }
+
+        const fallbackGraph = fbData as unknown as DecisionFlowGraph;
+        receivedComplete = true;
+        setShowBlockingOverlay(false);
+        setStreamingStatusMsg(null);
+        setGraph(fallbackGraph);
+        relayoutGraph(fallbackGraph);
+        const kbCount = fallbackGraph.sampleStats.kbRagSources ?? 0;
+        showToast(
+          `已基于 ${fallbackGraph.sampleStats.totalSources} 条真实资料${
+            kbCount > 0 ? `（含 ${kbCount} 条知乎知识库 RAG）` : ''
+          }生成决策流（核验 ${fallbackGraph.sampleStats.verifiedQuoteCount} 处原话）`
+        );
+        return true;
+      };
+
       try {
-        const res = await fetch('/api/flow/generate/stream', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            topicOrUrl: clean,
-            hintTitle: hintTitle?.trim() || undefined,
-            presetId,
-          }),
-          signal: abortController.signal,
-        });
+        let res: Response | null = null;
+        try {
+          res = await fetch('/api/flow/generate/stream', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              topicOrUrl: clean,
+              hintTitle: hintTitle?.trim() || undefined,
+              presetId,
+            }),
+            signal: abortController.signal,
+          });
+        } catch (streamFetchErr) {
+          if (
+            (streamFetchErr as { name?: string })?.name === 'AbortError' ||
+            abortController.signal.aborted
+          ) {
+            return;
+          }
+          await runFallbackJsonGenerate();
+          return;
+        }
 
         if (!res.ok) {
-          const errData = await res.json().catch(() => ({}));
+          if (TRANSIENT_HTTP_STATUSES.has(res.status)) {
+            await runFallbackJsonGenerate();
+            return;
+          }
+          const errData = (await res.json().catch(() => ({}))) as {
+            error?: string;
+          };
           setErrorBanner(
-            (errData as { error?: string }).error ||
-              '暂时无法为该问题生成决策流，请尝试换个核心词。'
+            errData.error || '暂时无法为该问题生成决策流，请尝试换个核心词。'
           );
           return;
         }
@@ -1082,8 +1211,11 @@ function DecisionFlowCanvasInner({ initialGraph }: InnerCanvasProps) {
           const fallbackGraph = (await res.json()) as DecisionFlowGraph;
           setGraph(fallbackGraph);
           relayoutGraph(fallbackGraph);
+          const kbCount = fallbackGraph.sampleStats.kbRagSources ?? 0;
           showToast(
-            `已基于 ${fallbackGraph.sampleStats.totalSources} 条真实公开资料生成决策流（核验 ${fallbackGraph.sampleStats.verifiedQuoteCount} 处原话）`
+            `已基于 ${fallbackGraph.sampleStats.totalSources} 条真实资料${
+              kbCount > 0 ? `（含 ${kbCount} 条知乎知识库 RAG）` : ''
+            }生成决策流（核验 ${fallbackGraph.sampleStats.verifiedQuoteCount} 处原话）`
           );
           return;
         }
@@ -1091,9 +1223,6 @@ function DecisionFlowCanvasInner({ initialGraph }: InnerCanvasProps) {
         const reader = res.body.getReader();
         const decoder = new TextDecoder('utf-8');
         let sseBuffer = '';
-        let workingGraph: DecisionFlowGraph | null = null;
-        let receivedComplete = false;
-        let receivedError = false;
         let streamedBranches = 0;
 
         const handleEvent = (ev: FlowStreamEvent) => {
@@ -1211,34 +1340,47 @@ function DecisionFlowCanvasInner({ initialGraph }: InnerCanvasProps) {
           }
         };
 
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          sseBuffer += decoder.decode(value, { stream: true });
-          const frames = sseBuffer.split('\n\n');
-          sseBuffer = frames.pop() ?? '';
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            sseBuffer += decoder.decode(value, { stream: true });
+            const frames = sseBuffer.split('\n\n');
+            sseBuffer = frames.pop() ?? '';
 
-          for (const frame of frames) {
-            for (const rawLine of frame.split(/\r?\n/)) {
-              const line = rawLine.trim();
-              if (!line.startsWith('data:')) continue;
-              const payloadStr = line.slice(5).trim();
-              if (!payloadStr) continue;
-              try {
-                handleEvent(JSON.parse(payloadStr) as FlowStreamEvent);
-              } catch {
-                // ignore malformed frame
+            for (const frame of frames) {
+              for (const rawLine of frame.split(/\r?\n/)) {
+                const line = rawLine.trim();
+                if (!line.startsWith('data:')) continue;
+                const payloadStr = line.slice(5).trim();
+                if (!payloadStr) continue;
+                try {
+                  handleEvent(JSON.parse(payloadStr) as FlowStreamEvent);
+                } catch {
+                  // ignore malformed frame
+                }
               }
             }
           }
+        } catch (readErr) {
+          if (
+            (readErr as { name?: string })?.name === 'AbortError' ||
+            abortController.signal.aborted
+          ) {
+            return;
+          }
         }
 
-        if (!receivedComplete && !receivedError && !workingGraph) {
-          setErrorBanner('流式响应提前中断，请重新点击生成。');
+        if (abortController.signal.aborted) {
+          return;
+        }
+
+        if (!receivedComplete && !receivedError) {
+          await runFallbackJsonGenerate();
         }
       } catch (err) {
-        if ((err as { name?: string })?.name !== 'AbortError') {
-          setErrorBanner('网络请求异常，请稍后重试。');
+        if ((err as { name?: string })?.name !== 'AbortError' && !abortController.signal.aborted) {
+          setErrorBanner('生成请求暂时超时，请稍后再试。');
         }
       } finally {
         if (streamAbortRef.current === abortController) {
@@ -1269,28 +1411,34 @@ function DecisionFlowCanvasInner({ initialGraph }: InnerCanvasProps) {
       setErrorBanner(null);
 
       try {
-        const res = await fetch('/api/flow/expand', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            graphTitle: graph.questionTitle,
-            parentNode: targetNode,
-            intent,
-            queryHint,
-            customPrompt,
-            drillLabel,
-            drillAngle,
-            existingNodeTitles: graph.nodes.map((n) => n.title),
-            existingSources: graph.sources.slice(0, 8),
-          }),
-        });
-        const data = await res.json();
+        const { res, data } = await fetchJsonWithRetry(
+          '/api/flow/expand',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              graphTitle: graph.questionTitle,
+              parentNode: targetNode,
+              intent,
+              queryHint,
+              customPrompt,
+              drillLabel,
+              drillAngle,
+              existingNodeTitles: graph.nodes.map((n) => n.title),
+              existingSources: graph.sources.slice(0, 8),
+            }),
+          },
+          1
+        );
         if (!res.ok) {
-          setErrorBanner(data.error || '节点深挖失败，请重试。');
+          setErrorBanner(
+            (typeof data.error === 'string' && data.error) ||
+              '节点深挖失败，请重试。'
+          );
           return;
         }
 
-        const payload = data as ExpandFlowResponse;
+        const payload = data as unknown as ExpandFlowResponse;
         const existingIds = new Set(graph.nodes.map((n) => n.id));
         const freshNodes = payload.newNodes.filter((n) => !existingIds.has(n.id));
         const freshEdges = payload.newEdges.filter(
@@ -1361,9 +1509,8 @@ function DecisionFlowCanvasInner({ initialGraph }: InnerCanvasProps) {
   const handleLoadHotList = useCallback(async () => {
     setIsLoadingHot(true);
     try {
-      const res = await fetch('/api/hot?limit=12');
-      const data = await res.json();
-      if (Array.isArray(data.items)) {
+      const { res, data } = await fetchJsonWithRetry('/api/hot?limit=12', undefined, 1);
+      if (res.ok && Array.isArray(data.items)) {
         setHotItems(data.items as ZhihuHotItem[]);
       }
     } catch {

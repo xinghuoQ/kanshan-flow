@@ -955,7 +955,7 @@ async function retrieveAndFilterFlowContext(params: {
   const evidencePromise = fetchEvidenceForTarget(target, {
     forceLive: params.bypassCache,
     readerContext: params.userCondition,
-    zhidaSoftTimeoutMs: 6500,
+    zhidaSoftTimeoutMs: 4500,
   });
 
   const globalPromise =

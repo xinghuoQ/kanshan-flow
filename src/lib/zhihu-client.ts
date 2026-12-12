@@ -1800,7 +1800,7 @@ export async function fetchKnowledgeRagSources(
           Limit: limit,
         }),
         cache: 'no-store',
-        signal: AbortSignal.timeout(6500),
+        signal: AbortSignal.timeout(4500),
       });
 
       if (!res.ok) {
